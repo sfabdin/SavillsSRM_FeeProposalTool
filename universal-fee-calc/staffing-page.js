@@ -1197,23 +1197,41 @@
     if (!(Box && Box.enabled)) { setStoreNote('local'); return; }
     try {
       const remote = await Box.pullStaff();                 // resolves staff.json in the shared folder
-      if (remote) S.hydrateFromRemote(remote);              // Box is the source of truth
-      else await Box.uploadStaff(S.readDb());               // first run: seed staff.json from local
-      let t = null, pushing = false;
-      S.attachRemote((db) => {
-        clearTimeout(t); pushing = true;
-        t = setTimeout(async () => {
-          try { Box.emitSync && Box.emitSync('syncing', 'staff.json'); await Box.uploadStaff(db); Box.emitSync && Box.emitSync('synced', ''); setStoreNote('box'); }
-          catch (e) { Box.emitSync && Box.emitSync('error', 'staff.json: ' + e.message); setStoreNote('error', e.message); }
-          finally { pushing = false; }
-        }, 1200);
-      });
+      /* Box's copy is THE copy: taken wholesale unless this browser holds an
+         edit that never reached Box, in which case the two are merged and the
+         result pushed. Taking it wholesale every time threw such edits away. */
+      let adopted = null;
+      if (remote) adopted = S.adoptRemote(remote);
+      else { await Box.uploadStaff(S.readDb()); S.markPushed(S.currentRev()); }   // first run: seed staff.json from local
+      let t = null, pushing = false, owed = null;
+      const send = async () => {
+        const db = owed; owed = null; if (!db) return;
+        const stamp = S.currentRev();                   // this write's local revision, marked pushed once Box has it
+        pushing = true;
+        try { Box.emitSync && Box.emitSync('syncing', 'staff.json'); await Box.uploadStaff(db); S.markPushed(stamp); Box.emitSync && Box.emitSync('synced', ''); setStoreNote('box'); }
+        catch (e) { Box.emitSync && Box.emitSync('error', 'staff.json: ' + e.message); setStoreNote('error', e.message); }
+        finally { pushing = false; }
+      };
+      S.attachRemote((db) => { owed = db; clearTimeout(t); t = setTimeout(send, 1200); });
+      // A matrix edit made in the last moments before the tab closes goes now, not never.
+      const flush = () => { if (owed) { clearTimeout(t); send(); } };
+      document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') flush(); });
+      window.addEventListener('pagehide', flush);
+      if (adopted === 'merged') S.pushNow();
       setStoreNote('box');
       // Live refresh: when the tab regains focus (and every 3 min) check the file's
       // etag; if a teammate saved, hydrate + re-render — mappings flow to everyone.
       const refresh = async () => {
         if (pushing || document.hidden || !Box.pullStaffIfChanged) return;
-        try { const r = await Box.pullStaffIfChanged(); if (r) { S.hydrateFromRemote(r); renderAll(); toast('Refreshed — a teammate saved changes to staff.json.'); } } catch (e) {}
+        if (owed) return;   // an edit is still on its way to Box
+        try {
+          const r = await Box.pullStaffIfChanged();
+          if (r) {
+            // Box's copy wholesale; merged only when this tab has edits it hasn't pushed.
+            if (S.adoptRemote(r) === 'merged') S.pushNow();
+            renderAll(); toast('Refreshed — a teammate saved changes to staff.json.');
+          }
+        } catch (e) {}
       };
       document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
       setInterval(refresh, 180000);

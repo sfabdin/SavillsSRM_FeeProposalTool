@@ -46,7 +46,7 @@
     set: proto.setItem.bind(localStorage),
     del: proto.removeItem.bind(localStorage),
   };
-  const isApp = (k) => /^savills-srm-/.test(k);
+  const isApp = (k) => /^(savills-srm-|srm_staff_)/.test(k);
   localStorage.getItem = (k) => isApp(k) ? (k in mem ? mem[k] : null) : real.get(k);
   localStorage.setItem = (k, v) => { if (isApp(k)) mem[k] = String(v); else real.set(k, v); };
   localStorage.removeItem = (k) => { if (isApp(k)) delete mem[k]; else real.del(k); };
@@ -54,6 +54,8 @@
 </script>
 <script src="universal-fee-calc/rates-catalog.js"></script>
 <script src="universal-fee-calc/store.js"></script>
+<script src="universal-fee-calc/box-adapter.js"></script>
+<script src="universal-fee-calc/staff.js"></script>
 <script>
 (function () {
   'use strict';
@@ -358,7 +360,173 @@
     return countAfterFirst === countAfterSecond || 'a second Work Order was created';
   });
 
-  /* ---- render ---- */
+
+  /* ============ SAVES THAT MUST NOT BE LOST (Box sync, Dec 2026) ============
+     Ported from the PPM tool after its lost-edit fixes: every place an older
+     copy could be written over a newer save. Box is faked at fetch(). */
+  const Box = window.UFC_Box, ST = window.UFC_Staff;
+  const asyncTests = [];
+  function testAsync(group, name, fn) { asyncTests.push({ group, name, fn }); }
+  const sq = (a, b, label) => (a === b) ? true : label + ': ' + JSON.stringify(a) + ' ≠ ' + JSON.stringify(b);
+  const stamp = (n) => '2026-0' + n + '-01T00:00:00.000Z';
+  const rec = (id, name, upd) => base({ id, updatedAt: upd || stamp(1), project: { name, client: 'Acme', status: 'draft' } });
+  const FEE = 'savills-srm-fee-db:v1';
+  const freshBook = (projects, extra) => {
+    const db = Object.assign({ schemaVersion: S.SCHEMA, projects: {}, activity: [], clients: {}, leaders: [] }, extra || {});
+    projects.forEach(p => { db.projects[p.id] = p; });
+    localStorage.setItem(FEE, JSON.stringify(db));
+    return db;
+  };
+  const names = (db) => Object.values((db && db.projects) || {}).map(p => p.project.name).sort().join('|');
+  const json = (o, headers) => new Response(JSON.stringify(o), { status: 200, headers: Object.assign({ 'content-type': 'application/json' }, headers || {}) });
+  /** A fake Box: `files` maps a file id to a list of copies served in turn
+      (the last repeats); `uploads` maps a file id to a list of statuses. */
+  function fakeBox(files, uploads) {
+    const served = {}, upCount = {}, sent = {};
+    window.fetch = async (url, opts) => {
+      opts = opts || {}; const u = String(url);
+      let m = u.match(/upload\.box\.com\/api\/2\.0\/files\/(\d+)\/content/);
+      if (m && opts.method === 'POST') {
+        const id = m[1]; const n = upCount[id] = (upCount[id] || 0) + 1;
+        const st = ((uploads || {})[id] || [])[n - 1] || 200;
+        (sent[id] = sent[id] || []).push({ body: JSON.parse(await opts.body.get('file').text()), ifMatch: (opts.headers || {})['If-Match'] || null });
+        if (st !== 200) return new Response('', { status: st });
+        return json({ entries: [{ etag: 'up' + n }] });
+      }
+      m = u.match(/api\.box\.com\/2\.0\/files\/(\d+)\?fields=etag/);
+      if (m) return json({ etag: 'e' + (served[m[1]] || 0) });
+      m = u.match(/api\.box\.com\/2\.0\/files\/(\d+)\/content/);
+      if (m) {
+        const list = (files || {})[m[1]] || [];
+        const i = served[m[1]] = (served[m[1]] || 0) + 1;
+        const v = list[Math.min(i, list.length) - 1];
+        if (typeof v === 'function') return json(v());
+        return v === undefined ? new Response('', { status: 404 }) : json(v);
+      }
+      return json({});
+    };
+    return { sent };
+  }
+  const realFetch = window.fetch;
+  const withBox = async (fn) => {
+    Box._test.reset(); Box.config.testMode = true; Box.setTestToken('test-token');
+    try { return await fn(); }
+    finally { window.fetch = realFetch; Box.config.testMode = false; Box._test.reset(); try { sessionStorage.removeItem('srm_box_devtoken'); } catch (e) {} }
+  };
+  const DATA = Box.config.dataFileId, STAFF = Box.config.staffFileId, STUDIO = Box.config.studioFileId;
+
+  test('Sync · projects', 'merging two books keeps flash snapshots from both sides, and any other key', () => {
+    const M = Box._test.mergeDb;
+    const remote = { projects: {}, snapshots: { '2026-04': { '#1 FLASH': { asOf: stamp(4), rows: {} } } }, later: 1 };
+    const local = { projects: {}, snapshots: { '2026-04': { '#2 FINAL': { asOf: stamp(5), rows: {} } }, '2026-05': { '#1 FLASH': { asOf: stamp(5), rows: {} } } } };
+    const out = M(remote, local);
+    const got = Object.keys(out.snapshots || {}).sort().map(k => k + ':' + Object.keys(out.snapshots[k]).sort().join('+')).join(' ');
+    return sq(got, '2026-04:#1 FLASH+#2 FINAL 2026-05:#1 FLASH', 'snapshots') === true ? sq(out.later, 1, 'an unknown key survives') : sq(got, '2026-04:#1 FLASH+#2 FINAL 2026-05:#1 FLASH', 'snapshots');
+  });
+  test('Sync · projects', 'on load, saves this browser holds that Box lacks are kept and counted as owed', () => {
+    freshBook([rec('fl_a', 'Edited here', stamp(5)), rec('fl_c', 'New here', stamp(5))]);
+    const remote = { projects: { fl_a: rec('fl_a', 'Box copy, older', stamp(3)), fl_b: rec('fl_b', 'Only in Box', stamp(3)) }, clients: {} };
+    const { merged, ahead } = Box._test.foldLocalIntoRemote(remote);
+    return sq(names(merged), 'Edited here|New here|Only in Box', 'merged') === true ? sq(ahead, 2, 'owed') : sq(names(merged), 'Edited here|New here|Only in Box', 'merged');
+  });
+  test('Sync · projects', 'a save over a teammate\'s newer copy is refused, and goes through when forced', () => {
+    freshBook([rec('sw_a', 'Teammate saved', stamp(5))]);
+    let code = null;
+    try { S.saveProject(rec('sw_a', 'Mine, from an older base', stamp(3)), { baseUpdatedAt: stamp(3) }); } catch (e) { code = e.code; }
+    if (code !== 'STALE_WRITE') return 'expected STALE_WRITE, got ' + code;
+    const p = S.saveProject(rec('sw_a', 'Mine, forced', stamp(3)), { baseUpdatedAt: stamp(3), force: true });
+    return p.updatedAt > stamp(5) || 'a forced save must still move updatedAt past the stored copy: ' + p.updatedAt;
+  });
+  test('Sync · projects', 'a version saved from the calculator survives the next autosave from its older copy', () => {
+    freshBook([]);
+    const p = S.saveProject(rec('vv_a', 'Versioned', stamp(1)));
+    const editorCopy = JSON.parse(JSON.stringify(S.getProject(p.id)));   // what the calculator holds
+    S.saveVersion(p.id, { label: 'Client counteroffer' });
+    editorCopy.updatedAt = S.getProject(p.id).updatedAt;               // the editor's base moves with it
+    S.saveProject(editorCopy, { baseUpdatedAt: editorCopy.updatedAt });
+    return sq((S.getProject(p.id).versions || []).map(v => v.label).join(), 'Client counteroffer', 'versions after the autosave');
+  });
+  testAsync('Sync · projects', 'a 412 pulls, merges, keeps a save made during the pull, and retries with the fresh etag', async () => withBox(async () => {
+    const remote = { schemaVersion: S.SCHEMA, projects: { cx_b: rec('cx_b', 'Only in Box', stamp(2)) }, clients: {}, activity: [] };
+    let posts = 0;
+    const box = fakeBox({ [DATA]: [() => {
+      // the person saves again while the conflict pull is in flight
+      if (posts) { const db = JSON.parse(localStorage.getItem(FEE)); db.projects.cx_c = rec('cx_c', 'Saved during the pull', stamp(6)); localStorage.setItem(FEE, JSON.stringify(db)); }
+      posts++; return remote;
+    }] }, { [DATA]: [412, 200] });
+    freshBook([rec('cx_a', 'Edited here', stamp(3))]);
+    await Box.syncNow();
+    const up = box.sent[DATA] || [];
+    if (up.length !== 2) return 'expected an upload, a 412, and one retry; saw ' + up.length + ' uploads';
+    if (!up[1].ifMatch) return 'the retry went without If-Match';
+    const local = names(JSON.parse(localStorage.getItem(FEE)));
+    if (local !== 'Edited here|Only in Box|Saved during the pull') return 'local book after the conflict: ' + local;
+    return sq(names(up[1].body), 'Edited here|Only in Box|Saved during the pull', 'the retry carries every save');
+  }));
+  testAsync('Sync · projects', 'with no etag held, the upload pulls and merges first, then sends If-Match', async () => withBox(async () => {
+    const box = fakeBox({ [DATA]: [{ schemaVersion: S.SCHEMA, projects: { ne_b: rec('ne_b', 'Teammate, only in Box', stamp(2)) }, clients: {}, activity: [] }] });
+    freshBook([rec('ne_a', 'Mine', stamp(3))]);
+    await Box.syncNow();
+    const up = (box.sent[DATA] || [])[0];
+    if (!up) return 'nothing uploaded';
+    if (!up.ifMatch) return 'uploaded blind, without If-Match';
+    return sq(names(up.body), 'Mine|Teammate, only in Box', 'the upload carries the teammate\'s project too');
+  }));
+
+  const staffDb = (allocs, extra) => Object.assign({ schemaVersion: 1, people: { pa: { id: 'pa', name: 'Pat A' } }, allocations: allocs, actuals: {}, mappings: { users: {}, projects: {} }, meta: { monthHours: 172, updatedAt: stamp(1) } }, extra || {});
+  const al = (id, project, upd) => ({ id, personId: 'pa', project, client: 'Acme', status: 'Active', type: 'Awarded', start: '2026-01', end: '2026-06', pct: 50, note: '', updatedAt: upd });
+  const projs = (db) => (db.allocations || []).map(a => a.project).sort().join('|');
+  test('Sync · staffing', 'an edit that never reached Box is merged on open, not replaced by Box\'s copy', () => {
+    ST.hydrateFromRemote(staffDb([al('a1', 'Alpha', stamp(1))])); ST.markPushed(ST.currentRev());
+    ST.saveAllocation(Object.assign({}, al('a3', 'Mine, not pushed'), { id: null }));
+    const how = ST.adoptRemote(staffDb([al('a1', 'Alpha', stamp(1)), al('a2', 'Teammate', stamp(2))]));
+    if (how !== 'merged') return 'expected a merge, got ' + how;
+    const got = projs(ST.readDb());
+    if (got !== 'Alpha|Mine, not pushed|Teammate') return 'after merge: ' + got;
+    ST.markPushed(ST.currentRev());
+    return sq(ST.adoptRemote(staffDb([al('a1', 'Alpha', stamp(1))])), 'replaced', 'a browser in step with Box takes Box\'s copy');
+  });
+  test('Sync · staffing', 'a deleted allocation does not come back from a copy that still has it', () => {
+    ST.hydrateFromRemote(staffDb([al('d1', 'Keep', stamp(1)), al('d2', 'Delete me', stamp(1))]));
+    ST.deleteAllocation('d2');
+    const merged = ST.mergeStaffDb(staffDb([al('d1', 'Keep', stamp(1)), al('d2', 'Delete me', stamp(1))]), ST.readDb());
+    return sq(projs(merged), 'Keep', 'after merge');
+  });
+  test('Sync · staffing', 'a bulk rename is stamped, so it wins over the older copy in a merge', () => {
+    ST.hydrateFromRemote(staffDb([al('r1', 'Old Name', stamp(1))]));
+    const db = ST.readDb(); db.allocations[0].project = 'New Name';
+    ST.setMonthHours(172);   // any writer, not only the row editor, saves the object that was edited in place
+    const merged = ST.mergeStaffDb(staffDb([al('r1', 'Old Name', stamp(2))]), ST.readDb());
+    return sq(projs(merged), 'New Name', 'after merge');
+  });
+  testAsync('Sync · staffing', 'a 412 on staff.json merges a teammate\'s rows instead of re-sending ours over them', async () => withBox(async () => {
+    ST.hydrateFromRemote(staffDb([al('s1', 'Alpha', stamp(1))])); ST.markPushed(ST.currentRev());
+    ST.saveAllocation(Object.assign({}, al('s1', 'Alpha (edited here)'), { updatedAt: null }));
+    const box = fakeBox({ [STAFF]: [staffDb([al('s1', 'Alpha', stamp(1))]), staffDb([al('s1', 'Alpha', stamp(1)), al('s2', 'Teammate row', stamp(2))])] }, { [STAFF]: [412, 200] });
+    await Box.uploadStaff(ST.readDb());
+    const up = box.sent[STAFF] || [];
+    if (up.length !== 2) return 'expected 2 uploads (412 then retry), saw ' + up.length;
+    return sq(projs(up[1].body), 'Alpha (edited here)|Teammate row', 'the retry');
+  }));
+  testAsync('Sync · studio', 'a 412 on studio.json merges and retries instead of dropping the save', async () => withBox(async () => {
+    const local = S.defaultStudio(); local.scenarios.mine = { id: 'mine', name: 'Mine', updatedAt: stamp(3) };
+    localStorage.setItem('savills-srm-studio-db:v1', JSON.stringify(local));
+    const theirs = S.defaultStudio(); theirs.scenarios.theirs = { id: 'theirs', name: 'Theirs', updatedAt: stamp(2) };
+    const box = fakeBox({ [STUDIO]: [theirs] }, { [STUDIO]: [412, 200] });
+    await Box._test.uploadStudio(S.readStudio());
+    const up = box.sent[STUDIO] || [];
+    if (up.length !== 2) return 'expected 2 uploads (412 then retry), saw ' + up.length;
+    return sq(Object.keys(up[1].body.scenarios).sort().join(), 'mine,theirs', 'the retry');
+  }));
+
+  /* ---- render (after the async tests) ---- */
+  (async () => {
+  for (const t of asyncTests) {
+    let ok = false, detail = '';
+    try { const r = await t.fn(); ok = r === true || r === undefined; if (typeof r === 'string') { ok = false; detail = r; } }
+    catch (e) { ok = false; detail = e.message; }
+    results.push({ group: t.group, name: t.name, ok, detail });
+  }
   const pass = results.filter(r => r.ok).length;
   const fail = results.length - pass;
   document.getElementById('summary').innerHTML =
@@ -377,6 +545,7 @@
   });
   document.getElementById('out').innerHTML = html;
   window.__testResults = { pass, fail, total: results.length, results };
+  })();
 })();
 </script>
 </body>

@@ -248,7 +248,13 @@
     db.schemaVersion = SCHEMA;
     if (!db.clients || typeof db.clients !== 'object') db.clients = {};
     try { syncLeadersFrom(db); } catch (e) {}
-    localStorage.setItem(KEY, JSON.stringify(db));
+    /* A bare setItem on a full browser threw out of boot, which then reported
+       "could not load from Box". Loud, and never fatal. */
+    try { localStorage.setItem(KEY, JSON.stringify(db)); }
+    catch (e) {
+      console.error('Local cache write failed (storage full?)', e);
+      try { document.dispatchEvent(new CustomEvent('ufc:sync', { detail: { state: 'error', message: 'Browser storage is full — the project book could not be cached locally. Clear old site data or contact the maintainer.', at: Date.now() } })); } catch (e2) {}
+    }
   }
 
   /* ===== Revenue Studio store — SEPARATE file (studio.json in Box) =====
@@ -376,13 +382,43 @@
     return (p && !p._deleted) ? p : null;
   }
 
-  function saveProject(record) {
+  function saveProject(record, opts) {
+    opts = opts || {};
     const db = readDb();
     const prev = record.id ? db.projects[record.id] : null;
     const isNew = !record.id;
+    /* Optimistic concurrency. The editor says which version it started from
+       (baseUpdatedAt). If the stored record has moved on since (a teammate's
+       save pulled from Box, or another tab), writing now would silently put
+       the older version back over their work. Refuse, and let the person
+       choose. opts.force overrides once they have. */
+    if (prev && !prev._deleted && opts.baseUpdatedAt && !opts.force
+        && (prev.updatedAt || '') > opts.baseUpdatedAt) {
+      const err = new Error('This project was saved by someone else while you were editing.');
+      err.code = 'STALE_WRITE';
+      err.remote = { updatedAt: prev.updatedAt, by: (prev.lastSavedBy && (prev.lastSavedBy.name || prev.lastSavedBy.username)) || null };
+      throw err;
+    }
     if (!record.id) record.id = 'proj_' + Math.random().toString(36).slice(2, 11);
     if (!record.createdAt) record.createdAt = new Date().toISOString();
-    record.updatedAt = new Date().toISOString();
+    /* updatedAt must be STRICTLY increasing per record: it is both the Box
+       merge tiebreaker and the concurrency token. */
+    {
+      let ts = new Date().toISOString();
+      const prevTs = (prev && prev.updatedAt) || '';
+      if (prevTs && ts <= prevTs) ts = new Date(new Date(prevTs).getTime() + 1).toISOString();
+      record.updatedAt = ts;
+    }
+    try { const cu = getCurrentUser() || {}; record.lastSavedBy = { username: cu.username || null, name: cu.name || null }; } catch (e) {}
+    /* Saved versions live on the stored record. The calculator saves from
+       its own copy, loaded before "+ Save current as version" was clicked,
+       so the next autosave wrote that older list back and the version just
+       saved was gone. Keep every version either side has. */
+    if (prev && Array.isArray(prev.versions) && prev.versions.length) {
+      const byId = {};
+      [...prev.versions, ...(record.versions || [])].forEach(v => { if (v && v.id) byId[v.id] = v; });
+      record.versions = Object.values(byId).sort((a, b) => (a.n || 0) - (b.n || 0));
+    }
     maybeSnapshotFinancials(record);   // freeze derived figures once booked
     maybeAutoVersion(record, prev);    // capture a version when status crosses a lifecycle milestone
     db.projects[record.id] = record;

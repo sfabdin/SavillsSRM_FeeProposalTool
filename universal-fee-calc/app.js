@@ -88,6 +88,7 @@
   let state = DEFAULT_STATE();
   let dirty = false;
   let autosaveTimer = null;
+  let conflicted = false;   // a teammate saved this project while it was open here; nothing autosaves until the person chooses
 
   /* ---------- Helpers ---------- */
   const uid = () => 'r' + Math.random().toString(36).slice(2, 9);
@@ -1523,6 +1524,7 @@
   function onCreateChangeOrder() {
     // Save the parent first so the contract baseline is current, then fork.
     saveToStore({ silent: true });
+    if (conflicted) return;   // the save was refused: a teammate changed this project; the banner asks what to do
     const res = STORE.createChangeOrder(state.id);
     if (!res || res.error) { alert(res && res.error || 'Could not create change order.'); return; }
     window.location.search = '?id=' + encodeURIComponent(res.co.id);
@@ -1531,6 +1533,7 @@
   function onApproveChangeOrder() {
     if (!confirm('Approve this change order? Its figures freeze and roll into the revised contract.')) return;
     saveToStore({ silent: true });
+    if (conflicted) return;   // the save was refused: a teammate changed this project; the banner asks what to do
     const res = STORE.approveChangeOrder(state.id);
     if (!res || res.error) { alert(res && res.error || 'Could not approve.'); return; }
     window.location.reload();
@@ -1539,6 +1542,7 @@
   function onRestampContract() {
     if (!confirm('Restamp the booked contract to the current scope? This refreshes the frozen figures and clears the changed flag.')) return;
     saveToStore({ silent: true });
+    if (conflicted) return;   // the save was refused: a teammate changed this project; the banner asks what to do
     const res = STORE.restampFinancials(state.id);
     if (!res) { alert('Could not restamp — check that the project is priced.'); return; }
     window.location.reload();
@@ -2595,11 +2599,13 @@
       saveToStore({ explicit: true });
     });
     // Safety net: flush a pending autosave if the tab closes within the debounce window.
-    window.addEventListener('beforeunload', () => {
-      if (dirty) {
-        const worthSaving = state.id || (state.project && state.project.name && state.project.name.trim()) || (state.roles && state.roles.length);
-        if (worthSaving) { clearTimeout(autosaveTimer); try { saveToStore({ silent: true }); } catch (e) {} }
-      }
+    window.addEventListener('beforeunload', (e) => {
+      if (!dirty) return;
+      const worthSaving = state.id || (state.project && state.project.name && state.project.name.trim()) || (state.roles && state.roles.length);
+      if (!worthSaving) return;
+      // In conflict nothing autosaves, so leaving now discards everything typed since: ask first.
+      if (conflicted) { e.preventDefault(); e.returnValue = ''; return; }
+      clearTimeout(autosaveTimer); saveToStore({ silent: true });
     });
     $('#print-btn').addEventListener('click', () => {
       window.print();
@@ -2741,6 +2747,7 @@
     // or at least one role) — so forgetting to click Save can't lose work.
     const worthSaving = state.id || (state.project && state.project.name && state.project.name.trim()) || (state.roles && state.roles.length);
     if (worthSaving) {
+      if (conflicted) { setSavedLabel('Not saved — conflict'); return; }   // wait for the person to choose
       clearTimeout(autosaveTimer);
       autosaveTimer = setTimeout(() => saveToStore({ silent: true }), 800);
       setSavedLabel('Unsaved…');
@@ -2756,7 +2763,10 @@
   function saveToStore(opts = {}) {
     try {
       const record = JSON.parse(JSON.stringify(state));
-      const saved = STORE.saveProject(record);
+      /* The version this editor started from: if the stored record is newer
+         (a teammate's save came in from Box, or another tab saved), the store
+         refuses rather than putting this older copy back over theirs. */
+      const saved = STORE.saveProject(record, { baseUpdatedAt: opts.force ? null : (state.updatedAt || null), force: !!opts.force });
       state.id = saved.id;
       state.createdAt = saved.createdAt;
       state.updatedAt = saved.updatedAt;
@@ -2771,9 +2781,39 @@
         setTimeout(() => { btn.textContent = o; }, 1100);
       }
     } catch (e) {
+      if (e && e.code === 'STALE_WRITE') { showConflictBanner(e.remote); return; }
       console.error('Save failed', e);
       alert('Save failed: ' + e.message);
     }
+  }
+
+  function showConflictBanner(remote) {
+    conflicted = true; dirty = true;
+    clearTimeout(autosaveTimer);
+    setSavedLabel('Not saved — conflict');
+    if (document.getElementById('ufc-conflict')) return;
+    const who = (remote && remote.by) ? escapeHtml(remote.by) : 'Someone else';
+    const when = (remote && remote.updatedAt) ? formatTime(remote.updatedAt) : 'just now';
+    const el = document.createElement('div');
+    el.id = 'ufc-conflict';
+    el.style.cssText = 'position:fixed;left:0;right:0;bottom:0;z-index:9998;background:#CE181E;color:#fff;padding:14px 22px;display:flex;align-items:center;gap:18px;flex-wrap:wrap;box-shadow:0 -6px 24px rgba(0,0,0,.25);font-family:var(--font-body),sans-serif;';
+    el.innerHTML = `
+      <div style="flex:1;min-width:280px;font-size:13px;line-height:1.5;">
+        <strong style="font-family:var(--font-display),sans-serif;font-weight:700;">${who} saved this project at ${escapeHtml(when)}, while you were editing.</strong><br>
+        Your changes are still here on screen but are <b>not saved</b>. Reload theirs to start from the current version, or keep yours to overwrite it.
+      </div>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;">
+        <button id="ufc-conflict-reload" style="font-family:var(--font-display),sans-serif;font-weight:700;font-size:11px;letter-spacing:.1em;text-transform:uppercase;padding:11px 16px;border:0;background:#fff;color:#CE181E;cursor:pointer;">Reload their version</button>
+        <button id="ufc-conflict-force" style="font-family:var(--font-display),sans-serif;font-weight:700;font-size:11px;letter-spacing:.1em;text-transform:uppercase;padding:11px 16px;border:2px solid #fff;background:transparent;color:#fff;cursor:pointer;">Keep mine · overwrite</button>
+      </div>`;
+    document.body.appendChild(el);
+    document.getElementById('ufc-conflict-reload').onclick = () => { el.remove(); conflicted = false; dirty = false; window.location.reload(); };
+    document.getElementById('ufc-conflict-force').onclick = () => {
+      if (!confirm('Overwrite their version with yours? Their changes since you opened this project will be replaced. A version snapshot is kept either way.')) return;
+      try { if (state.id) STORE.saveVersion(state.id, { label: 'Before overwrite (conflict)', auto: true }); } catch (err) {}
+      el.remove(); conflicted = false;
+      saveToStore({ force: true, explicit: true });
+    };
   }
 
   function setSavedLabel(text) {
@@ -2866,6 +2906,8 @@
     const label = prompt('Name this version (e.g. "Client counteroffer", "v2 after Kathy review"):', '');
     if (label === null) return;   // cancelled
     STORE.saveVersion(state.id, { label: label || '' });
+    // Saving a version restamps the record; this editor's base moves with it, or the next autosave would look like a conflict with itself.
+    { const r = STORE.getProject(state.id); if (r) state.updatedAt = r.updatedAt; }
     refreshVersionCount();
     renderVersionList();
   }

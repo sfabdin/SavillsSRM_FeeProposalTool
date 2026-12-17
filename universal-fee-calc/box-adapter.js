@@ -220,6 +220,7 @@
     // Flush any unsynced changes BEFORE tearing down the session, so signing
     // out can never strand a save in this browser.
     try { if (_pending) { clearTimeout(_pushTimer); await pushNow(); } } catch (e) {}
+    try { if (_studioPending) { clearTimeout(_studioTimer); await studioPushNow(); } } catch (e) {}
     clearToken();
     try { Store.setRealIdentity(null); } catch (e) {}
     try { Store.clearImpersonation(); } catch (e) {}
@@ -305,9 +306,22 @@
   // a big shrink always means something is wrong. Box.forcePush() overrides.
   let _forcePush = false;
   Box.forcePush = async function () { _forcePush = true; try { await syncNow(); } finally { _forcePush = false; } };
+  /* A 412 means a teammate's save landed first. Retrying instantly means
+     every tab that collided retries in the same instant and collides again,
+     so each retry waits a random 0.4–1.2 s, longer on each attempt. */
+  const conflictPause = (depth) => new Promise(r => setTimeout(r, (400 + Math.random() * 800) * ((depth || 0) + 1)));
   async function uploadRemote(db, depth) {
     depth = depth || 0;
-    if (depth > 3) throw new Error('sync conflict — too many concurrent saves, will retry');
+    if (depth > 5) throw new Error('sync conflict — too many concurrent saves, will retry');
+    /* NEVER UPLOAD WITHOUT A MERGE BASE. With no etag held (the boot pull
+       failed, or nothing has been pulled yet) If-Match is left off and Box
+       takes whatever we send: every teammate save since this browser last
+       synced, gone. Look first, merge, then upload with the etag just set. */
+    if (!_etag) {
+      const remote = await pullRemote();             // sets _etag and _remoteCount
+      db = mergeDb(remote, db);
+      Store.hydrateFromRemote(withCurrentLocal(db));  // a save made while we pulled stays
+    }
     const localCount = Object.keys((db && db.projects) || {}).length;
     if (!_forcePush && _remoteCount >= 10 && localCount < _remoteCount * 0.5) {
       throw new Error('Sync blocked to protect data: this browser has ' + localCount + ' projects but Box has ' + _remoteCount + '. Reload the page to re-sync first.');
@@ -328,9 +342,14 @@
       body: form,
     });
     if (res.status === 412) {
-      // Etag mismatch: someone else saved first. Pull, merge, retry once.
+      // Etag mismatch: someone else saved first. Wait a beat, pull, merge, retry.
+      await conflictPause(depth);
       const remote = await pullRemote();
-      const merged = mergeDb(remote, db);
+      /* Fold in THIS browser's book as it is now, not only the copy this
+         upload started with: a save made during the pause and pull is in
+         localStorage and nowhere else, and hydrating the older merge over it
+         put the previous version back on screen (and under the next edit). */
+      const merged = withCurrentLocal(mergeDb(remote, db));
       Store.hydrateFromRemote(merged);
       return uploadRemote(merged, depth + 1);
     }
@@ -373,8 +392,71 @@
     out.activity = Object.values(seen)
       .sort((a, b) => (a.ts || '').localeCompare(b.ts || ''))
       .slice(-500);
+    /* Flash snapshots (period → label → capture). These were not merged at
+       all, so every boot hydrated a book without them and the next save
+       pushed that to Box: captured flashes vanished. Union both levels; the
+       same label for the same month keeps the later capture. */
+    (function () {
+      const rs = remote.snapshots, ls = local.snapshots;
+      if (!rs && !ls) return;
+      const merged = { ...(rs || {}) };
+      Object.entries(ls || {}).forEach(([ym, labels]) => {
+        if (!merged[ym]) { merged[ym] = labels; return; }
+        const both = { ...merged[ym] };
+        Object.entries(labels || {}).forEach(([lbl, snap]) => {
+          const cur = both[lbl];
+          if (!cur || ((snap && snap.asOf) || '') >= ((cur && cur.asOf) || '')) both[lbl] = snap;
+        });
+        merged[ym] = both;
+      });
+      out.snapshots = merged;
+    })();
+    // Anything else on the book (now or added later): keep it rather than drop it.
+    Object.keys({ ...remote, ...local }).forEach(k => {
+      if (k in out || k === 'schemaVersion') return;
+      out[k] = (k in local) ? local[k] : remote[k];
+    });
     return out;
   }
+
+  /* ---- This browser's copy of the book, and what it holds that Box lacks ---- */
+  const FEE_KEY = 'savills-srm-fee-db:v1';
+  function localBookRaw() { try { return localStorage.getItem(FEE_KEY); } catch (e) { return null; } }
+  /** `db` with this browser's current book folded over it (newest per record). */
+  function withCurrentLocal(db) {
+    let cur = null;
+    try { cur = JSON.parse(localBookRaw() || 'null'); } catch (e) { cur = null; }
+    return (cur && cur.projects) ? mergeDb(db, cur) : db;
+  }
+  /** How many projects or clients this browser holds a NEWER copy of than
+      Box (or holds and Box has never seen): saves that never got uploaded. */
+  function localAhead(remote, local) {
+    let n = 0;
+    ['projects', 'clients'].forEach(kind => {
+      const rp = (remote && remote[kind]) || {};
+      Object.entries((local && local[kind]) || {}).forEach(([id, lp]) => {
+        if (!lp) return;
+        const r = rp[id];
+        if (!r) { if (!lp._deleted) n++; return; }
+        if ((lp.updatedAt || '') > (r.updatedAt || '')) n++;
+      });
+    });
+    return n;
+  }
+  /** Box's book with this browser's newer saves folded in. `ahead` > 0 means
+      the result holds work Box does not have yet, so the caller pushes it. */
+  function foldLocalIntoRemote(remote) {
+    let local = null;
+    try { local = JSON.parse(localBookRaw() || 'null'); } catch (e) { local = null; }
+    if (!local || !local.projects) return { merged: remote, ahead: 0 };
+    return { merged: mergeDb(remote, local), ahead: localAhead(remote, local) };
+  }
+
+  /* A failed push is retried on its own when the failure is the kind that
+     clears up: a conflict, a 5xx, a network drop. Anything else waits for
+     the next save. */
+  function isRetryable(e) { return /conflict|412|failed: 5\d\d|network|fetch/i.test(String(e && e.message)); }
+  const retryDelay = () => 5000 + Math.random() * 5000;
 
   // ---- Debounced push (attached to store via attachRemote) ----
   let _pushTimer = null, _pending = null;
@@ -394,15 +476,20 @@
       await uploadRemote(db);
       emitSync('synced', '');
     } catch (e) {
-      _pending = db;                       // keep the pending data so a retry can flush it
+      /* Keep the data so a retry can flush it, but only if nothing newer
+         arrived while the upload was in flight: every pending value is the
+         WHOLE book, so a newer one already holds this save, and writing the
+         old snapshot back over it would drop the newer edit. */
+      if (!_pending) _pending = db;
       emitSync('error', e.message || 'Sync failed');
       console.warn('Box push failed', e);
+      if (isRetryable(e)) { clearTimeout(_pushTimer); _pushTimer = setTimeout(pushNow, retryDelay()); }
     }
   }
   // Manual "Sync now": flush pending, or re-push the current local db if nothing is pending.
   async function syncNow() {
     let db = _pending;
-    if (!db) { try { db = JSON.parse(localStorage.getItem('savills-srm-fee-db:v1') || 'null'); } catch (e) {} }
+    if (!db) { try { db = JSON.parse(localBookRaw() || 'null'); } catch (e) {} }
     if (!db) { emitSync('synced', ''); return; }
     _pending = db;
     await pushNow();
@@ -413,6 +500,8 @@
      last save. And warn the user if a sync is still pending on unload. */
   function flushPending() {
     if (_pending) { clearTimeout(_pushTimer); pushNow(); }
+    // Revenue Studio too: a scenario saved in the last moments before close stayed in this browser.
+    try { if (_studioPending) { clearTimeout(_studioTimer); studioPushNow(); } } catch (e) {}
   }
   if (typeof document !== 'undefined') {
     document.addEventListener('visibilitychange', () => {
@@ -420,10 +509,17 @@
     });
     window.addEventListener('pagehide', flushPending);
     window.addEventListener('beforeunload', (e) => {
-      if (_pending) { flushPending(); e.preventDefault(); e.returnValue = ''; }
+      if (_pending || _studioPending) { flushPending(); e.preventDefault(); e.returnValue = ''; }
     });
   }
   Box.syncNow = syncNow;
+  /* Test seam for tests.html: the merge helpers, and a way to put module
+     state back so a test's retry timer never fires into the next test. */
+  Box._test = {
+    mergeDb, mergeStudioDb, foldLocalIntoRemote, uploadStudio,
+    pending: () => _pending,
+    reset() { clearTimeout(_pushTimer); _pushTimer = null; _pending = null; _etag = null; _staffEtag = null; clearTimeout(_studioTimer); _studioTimer = null; _studioPending = null; _studioEtag = null; },
+  };
 
   // ---- Paylocity actuals CSV (SEPARATE small file, written by the scheduled
   // Paylocity pull or dropped into the Box folder by hand). Read-only here. ----
@@ -492,9 +588,17 @@
     if (_staffEtag && m.etag === _staffEtag) return null;        // unchanged since our last pull/push
     return pullStaff();
   }
-  async function uploadStaff(db) {
+  async function uploadStaff(db, depth) {
     const id = await resolveStaffFileId();
     if (!id) return;
+    const Staff = window.UFC_Staff;
+    /* No etag means this page has never seen Box's copy, and a PUT without
+       If-Match replaces whatever is there: every teammate edit since this
+       browser last synced. Look first; merge if there is anything to merge. */
+    if (!_staffEtag) {
+      const remote = await pullStaff();          // sets _staffEtag when the file exists
+      if (remote && remote.allocations && Staff && Staff.mergeFromRemote) db = Staff.mergeFromRemote(remote);
+    }
     const token = await ensureToken(); if (!token) throw new Error('not authenticated');
     const form = new FormData();
     form.append('attributes', JSON.stringify({ name: 'staff.json' }));
@@ -504,9 +608,16 @@
       headers: { Authorization: 'Bearer ' + token, ...(_staffEtag ? { 'If-Match': _staffEtag } : {}) },
       body: form,
     });
-    if (res.status === 412) {                                    // someone else saved — refresh etag, retry once
-      const meta = await boxFetch('/files/' + id + '?fields=etag');
-      if (meta.ok) { const m = await meta.json(); _staffEtag = m.etag; return uploadStaff(db); }
+    if (res.status === 412) {
+      /* Someone else saved first. This used to fetch the new etag and send
+         OUR copy again, erasing every row they had just saved. Now:
+         pull → merge record by record → push the merged result. */
+      if ((depth || 0) >= 3) throw new Error('staff push failed: repeated conflicts');
+      await conflictPause(depth);
+      const remote = await pullStaff();          // also refreshes _staffEtag
+      let merged = db;
+      if (remote && remote.allocations && Staff && Staff.mergeFromRemote) merged = Staff.mergeFromRemote(remote);
+      return uploadStaff(merged, (depth || 0) + 1);
     }
     if (!res.ok) throw new Error('staff push failed: ' + res.status);
     try { const j = await res.json(); if (j.entries && j.entries[0]) _staffEtag = j.entries[0].etag; } catch (e) {}
@@ -524,7 +635,23 @@
     if (!res.ok) throw new Error('studio pull failed: ' + res.status);
     return JSON.parse(await res.text());
   }
-  async function uploadStudio(s) {
+  /* Baselines carry no updatedAt (frozen targets, rarely edited at once), so
+     a same-id collision keeps the local copy, the one being saved. Scenarios
+     merge newest-wins per id. Every record from BOTH sides survives. */
+  function mergeStudioDb(remote, local) {
+    const out = Store.defaultStudio();
+    remote = remote || {}; local = local || {};
+    out.baselines = { ...(remote.baselines || {}), ...(local.baselines || {}) };
+    const scen = { ...(remote.scenarios || {}) };
+    Object.entries(local.scenarios || {}).forEach(([id, ls]) => {
+      const rs = scen[id];
+      if (!rs || ((ls && ls.updatedAt) || '') >= ((rs && rs.updatedAt) || '')) scen[id] = ls;
+    });
+    out.scenarios = scen;
+    Object.keys({ ...remote, ...local }).forEach(k => { if (!(k in out) && k !== 'schemaVersion') out[k] = (k in local) ? local[k] : remote[k]; });
+    return out;
+  }
+  async function uploadStudio(s, depth) {
     const id = BOX_CONFIG.studioFileId;
     if (!id || /PASTE/.test(id)) return;                         // local-only until configured
     const token = await ensureToken(); if (!token) throw new Error('not authenticated');
@@ -536,8 +663,19 @@
       headers: { Authorization: 'Bearer ' + token, ...(_studioEtag ? { 'If-Match': _studioEtag } : {}) },
       body: form,
     });
-    if (res.ok) { const j = await res.json(); if (j.entries && j.entries[0]) _studioEtag = j.entries[0].etag; }
-    else if (res.status !== 412) throw new Error('studio upload failed: ' + res.status);
+    if (res.status === 412) {
+      /* A teammate saved first. This used to give up silently here: the
+         save stayed in this browser and was replaced by Box's copy on the
+         next load. Pull → merge → retry, like projects.json. */
+      if ((depth || 0) >= 3) throw new Error('studio push failed: repeated conflicts');
+      await conflictPause(depth);
+      const remote = await pullStudio();          // also refreshes _studioEtag
+      const merged = mergeStudioDb(mergeStudioDb(remote, s), Store.readStudio());   // and a save made meanwhile
+      Store.hydrateStudioFromRemote(merged);
+      return uploadStudio(merged, (depth || 0) + 1);
+    }
+    if (!res.ok) throw new Error('studio upload failed: ' + res.status);
+    const j = await res.json(); if (j.entries && j.entries[0]) _studioEtag = j.entries[0].etag;
   }
   let _studioTimer = null, _studioPending = null;
   function scheduleStudioPush(s) {
@@ -549,7 +687,13 @@
     if (!_studioPending) return;
     const tok = await ensureToken(); if (!tok) return;
     const s = _studioPending; _studioPending = null;
-    try { await uploadStudio(s); } catch (e) { _studioPending = s; console.warn('studio push failed', e); }
+    try { await uploadStudio(s); }
+    catch (e) {
+      if (!_studioPending) _studioPending = s;               // a newer save already holds everything this one did
+      console.warn('studio push failed', e);
+      emitSync('error', 'Revenue Studio not saved to Box yet' + (isRetryable(e) ? ' — retrying' : ': ' + (e.message || e)));
+      if (isRetryable(e)) { clearTimeout(_studioTimer); _studioTimer = setTimeout(studioPushNow, retryDelay()); }
+    }
   }
   Box.pullStudio = pullStudio;
 
@@ -636,11 +780,12 @@
       Store.setRealIdentity({ username: me.login, name: me.name });
     } catch (e) { console.warn('identity failed', e); }
     // Pull remote → local
+    let bootOwes = null;
     try {
       const remote = await pullRemote();
-      const local = JSON.parse(localStorage.getItem('savills-srm-fee-db:v1') || 'null');
-      const merged = local ? mergeDb(remote, local) : remote;
+      const { merged, ahead } = foldLocalIntoRemote(remote);
       Store.hydrateFromRemote(merged);
+      if (ahead) bootOwes = merged;   // saves that never reached Box (closed tab, failed push)
       emitSync('synced', '');
     } catch (e) {
       emitSync('error', 'Could not load from Box — showing local cache');
@@ -658,15 +803,22 @@
     }
     // Attach the push hook so future writes mirror to Box
     Store.attachRemote(schedulePush);
+    if (bootOwes) schedulePush(bootOwes);   // this browser held saves Box never got
     // Rolling weekly backup of projects.json (on top of Box's own version
     // history) — fire and forget; failures never affect boot.
     weeklyBackup();
-    // Revenue Studio file (separate). Pull → hydrate → attach its push hook.
+    // Revenue Studio file (separate). Pull → merge → hydrate → attach its push hook.
+    let studioOwes = null;
     try {
       const studio = await pullStudio();
-      Store.hydrateStudioFromRemote(studio);
+      const local = Store.readStudio();
+      // Merged, not taken wholesale: a scenario or baseline saved here that never reached Box stays.
+      const merged = mergeStudioDb(studio, local);
+      Store.hydrateStudioFromRemote(merged);
+      if (JSON.stringify(merged) !== JSON.stringify(mergeStudioDb(studio, null))) studioOwes = merged;
     } catch (e) { console.warn('studio pull failed', e); }
     Store.attachStudioRemote(scheduleStudioPush);
+    if (studioOwes) scheduleStudioPush(studioOwes);
     return { ok: true, backend: 'box' };
   }
 

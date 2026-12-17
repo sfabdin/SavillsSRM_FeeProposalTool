@@ -203,7 +203,20 @@
     if (!accessOk()) { renderDenied(); return; }
     buildIdentityBar();
     // shared staff.json (actuals + mappings) — pull latest before first render
-    try { const Box = window.UFC_Box; if (Box && Box.enabled && Box.pullStaff) { const remote = await Box.pullStaff(); if (remote) S.hydrateFromRemote(remote); } } catch (e) {}
+    try {
+      const Box = window.UFC_Box;
+      if (Box && Box.enabled && Box.pullStaff) {
+        /* Box's copy wholesale ONLY when this browser holds nothing Box
+           lacks. Taking it wholesale every time threw away any staffing edit
+           that had not reached Box yet the moment someone opened this page. */
+        const remote = await Box.pullStaff();
+        const how = remote ? S.adoptRemote(remote) : null;
+        /* This page writes too (the fee-link cell), and had no push attached:
+           the link lived in this browser only until the next load replaced it. */
+        if (Box.uploadStaff) S.attachRemote((db) => { const stamp = S.currentRev(); Box.uploadStaff(db).then(() => S.markPushed(stamp)).catch(e => console.warn('staff push failed', e)); });
+        if (how === 'merged') S.pushNow();
+      }
+    } catch (e) {}
     setStoreNote();
     state.winStart = S.ymAdd(S.currentYM(), -3);
     const startSel = $('#win-start');
