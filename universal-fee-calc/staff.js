@@ -137,25 +137,176 @@
      is wired by the page after boot; hydrate never re-triggers a push. */
   let _push = null;
   function attachRemote(fn) { _push = typeof fn === 'function' ? fn : null; }
+  /* A bare setItem on a full browser throws, and inside boot that took the
+     page down. Loud, and never fatal. */
+  function safeSet(value) {
+    try { localStorage.setItem(KEY, value); return true; }
+    catch (e) {
+      console.error('Local cache write failed for the staffing matrix (storage full?)', e);
+      try { document.dispatchEvent(new CustomEvent('ufc:sync', { detail: { state: 'error', message: 'Browser storage is full — the staffing matrix could not be cached locally.', at: Date.now() } })); } catch (e2) {}
+      return false;
+    }
+  }
   function hydrateFromRemote(db) {
     if (!db || !db.people || !db.allocations) return false;
     if (!db.actuals) db.actuals = {};
     if (!db.mappings) db.mappings = { users: {}, projects: {} };
+    if (!db.deleted) db.deleted = {};
     if (!db.meta) db.meta = { monthHours: DEFAULT_MONTH_HOURS };
     db.schemaVersion = SCHEMA;
-    localStorage.setItem(KEY, JSON.stringify(db));
+    safeSet(JSON.stringify(db));
     _dbCache = db;
     return true;
+  }
+  /* What changed since the stored copy, recorded on the records themselves
+     so two browsers' copies can be merged row by row instead of whole-file:
+       · an allocation or person that differs from the stored copy gets a
+         fresh updatedAt (renames and bulk edits included, not only the
+         single-row editor);
+       · one that is gone gets a tombstone, so a merge with a copy that
+         still has it does not bring it back;
+       · actuals and lateness carry their own change stamps. */
+  function stampChanges(db) {
+    let prev = null;
+    try { prev = JSON.parse(localStorage.getItem(KEY) || 'null'); } catch (e) { prev = null; }
+    const now = new Date().toISOString();
+    db.deleted = db.deleted || {};
+    if (!prev || !prev.allocations) return;
+    const strip = (x) => { if (!x) return ''; const c = Object.assign({}, x); delete c.updatedAt; delete c.updatedBy; return JSON.stringify(c); };
+    const before = {}; prev.allocations.forEach(a => { if (a && a.id) before[a.id] = a; });
+    const kept = new Set();
+    db.allocations.forEach(a => {
+      if (!a || !a.id) return; kept.add(a.id);
+      if (!before[a.id] || strip(before[a.id]) !== strip(a)) a.updatedAt = a.updatedAt && (!before[a.id] || a.updatedAt > (before[a.id].updatedAt || '')) ? a.updatedAt : now;
+      if (db.deleted[a.id]) delete db.deleted[a.id];          // re-added on purpose
+    });
+    Object.keys(before).forEach(id => { if (!kept.has(id)) db.deleted[id] = now; });
+    const pb = prev.people || {};
+    Object.entries(db.people || {}).forEach(([id, per]) => {
+      if (!per) return;
+      if (!pb[id] || strip(pb[id]) !== strip(per)) per.updatedAt = now;
+      if (db.deleted['person:' + id]) delete db.deleted['person:' + id];
+    });
+    Object.keys(pb).forEach(id => { if (!(db.people || {})[id]) db.deleted['person:' + id] = now; });
+    db.meta = db.meta || {};
+    if (JSON.stringify(prev.actuals || {}) !== JSON.stringify(db.actuals || {})) db.meta.actualsAt = now;
+    if (JSON.stringify(prev.mappings || {}) !== JSON.stringify(db.mappings || {})) db.meta.mappingsAt = now;
+    // Tombstones only need to outlive every browser's stale copy; keep 180 days.
+    const cutoff = new Date(Date.now() - 180 * 86400000).toISOString();
+    Object.keys(db.deleted).forEach(k => { if (db.deleted[k] < cutoff) delete db.deleted[k]; });
   }
   function writeDb(db) {
     db.schemaVersion = SCHEMA;
     db.meta = db.meta || {};
+    try { stampChanges(db); } catch (e) { console.warn('staff change stamps failed', e); }
     db.meta.updatedAt = new Date().toISOString();
+    bumpRev();
     try { const u = window.UFC_Store && window.UFC_Store.getCurrentUser && window.UFC_Store.getCurrentUser(); if (u && u.username) db.meta.updatedBy = u.username; } catch (e) {}
-    localStorage.setItem(KEY, JSON.stringify(db));
+    safeSet(JSON.stringify(db));
     _dbCache = db;
     if (_push) { try { _push(db); } catch (e) { console.warn('staff push failed', e); } }
   }
+
+  /* ---------- Box: take, merge, and what is still owed ----------
+     staff.json used to be taken from Box WHOLESALE on every open and every
+     refresh, so an edit that never reached Box (the tab closed inside the
+     push's 1.2 s debounce, a failed push, a page with no push attached) was
+     thrown away the next time anyone opened the matrix here. And a conflict
+     on upload re-sent this browser's whole file over a teammate's.
+
+     Now: a local write counter (never part of staff.json) records each
+     edit, and a marker records the last one that landed in Box. A browser
+     at the marker holds nothing Box lacks and takes Box's file wholesale;
+     one with an unpushed edit MERGES record by record and pushes the result. */
+  const PUSHED_KEY = 'srm_staff_pushed_v1', REV_KEY = 'srm_staff_rev_v1';
+  function currentRev() { let r = 0; try { r = parseInt(localStorage.getItem(REV_KEY) || '0', 10) || 0; } catch (e) {} return r; }
+  function bumpRev() { const r = currentRev() + 1; try { localStorage.setItem(REV_KEY, String(r)); } catch (e) {} return r; }
+  function markPushed(rev) { try { if (rev == null) localStorage.removeItem(PUSHED_KEY); else localStorage.setItem(PUSHED_KEY, String(rev)); } catch (e) {} }
+  /** A copy nobody has edited: the shipped seed, written on first open. */
+  function isPristineSeed(db) {
+    return !!(db && db.meta && db.meta.matrixImportedAt && !db.meta.matrixSource
+      && !Object.keys(db.actuals || {}).length && !Object.keys(db.deleted || {}).length
+      && !(db.allocations || []).some(a => a && a.updatedAt));
+  }
+  /** True when this browser's copy carries an edit that has not landed in Box. */
+  function hasUnpushedEdits(db) {
+    db = db || readDb();
+    if (!db || !db.meta || !db.meta.updatedAt) return false;
+    if (isPristineSeed(db)) return false;
+    let pushed = null; try { pushed = localStorage.getItem(PUSHED_KEY); } catch (e) {}
+    return pushed !== String(currentRev());
+  }
+  /** Take Box's staff.json: wholesale when nothing here is unpushed, merged
+      otherwise. Returns 'replaced' | 'merged' | null (nothing usable came). */
+  function adoptRemote(remote) {
+    if (!remote || !remote.people || !remote.allocations) return null;
+    if (hasUnpushedEdits()) { mergeFromRemote(remote); return 'merged'; }
+    hydrateFromRemote(remote);
+    markPushed(currentRev());
+    return 'replaced';
+  }
+  /** Fold Box's copy into this browser's, record by record, and keep it. */
+  function mergeFromRemote(remote) {
+    const local = readDb();
+    const merged = isPristineSeed(local) ? remote : mergeStaffDb(remote, local);
+    hydrateFromRemote(merged);
+    return merged;
+  }
+  /** Send the current copy through the push hook now. */
+  function pushNow() { if (_push) { try { _push(readDb()); return true; } catch (e) { console.warn('staff push failed', e); } } return false; }
+
+  /** Two copies of staff.json → one. Nothing either side added is dropped;
+      for the same record the newer stamp wins; a deletion wins over any
+      copy older than it. */
+  function mergeStaffDb(remote, local) {
+    if (!remote || !remote.allocations) return local;
+    if (!local || !local.allocations) return remote;
+    const out = defaultDb();
+    const tombs = Object.assign({}, remote.deleted || {});
+    Object.entries(local.deleted || {}).forEach(([id, ts]) => { if (!tombs[id] || ts > tombs[id]) tombs[id] = ts; });
+    const pick = (r, l) => (!r ? l : !l ? r : ((l.updatedAt || '') >= (r.updatedAt || '') ? l : r));
+    const alive = (x, key) => !tombs[key] || (x.updatedAt || '') > tombs[key];
+    const byId = {};
+    (remote.allocations || []).forEach(a => { if (a && a.id) byId[a.id] = a; });
+    (local.allocations || []).forEach(a => { if (a && a.id) byId[a.id] = pick(byId[a.id], a); });
+    out.allocations = Object.values(byId).filter(a => alive(a, a.id));
+    out.people = {};
+    new Set([...Object.keys(remote.people || {}), ...Object.keys(local.people || {})]).forEach(id => {
+      const p = pick((remote.people || {})[id], (local.people || {})[id]);
+      if (p && alive(p, 'person:' + id)) out.people[id] = p;
+    });
+    // A person still carrying an allocation is never dropped from the roster.
+    out.allocations.forEach(a => { if (a.personId && !out.people[a.personId]) { const p = (local.people || {})[a.personId] || (remote.people || {})[a.personId]; if (p) out.people[a.personId] = p; } });
+    out.deleted = tombs;
+    const rm = remote.meta || {}, lm = local.meta || {};
+    // Actuals come from one import, so they travel whole: the side that changed them last.
+    out.actuals = Object.assign({}, ((lm.actualsAt || '') >= (rm.actualsAt || '') ? local.actuals : remote.actuals) || {});
+    // Mappings: union per kind; where both sides set the same key, the side that changed mappings last.
+    const rM = remote.mappings || {}, lM = local.mappings || {};
+    const lFirst = (lm.mappingsAt || '') >= (rm.mappingsAt || '');
+    out.mappings = {};
+    new Set([...Object.keys(rM), ...Object.keys(lM)]).forEach(k => {
+      const a = rM[k], b = lM[k];
+      if (a && b && typeof a === 'object' && typeof b === 'object' && !Array.isArray(a) && !Array.isArray(b)) out.mappings[k] = lFirst ? Object.assign({}, a, b) : Object.assign({}, b, a);
+      else out.mappings[k] = (k in lM) ? (lFirst || !(k in rM) ? b : a) : a;
+    });
+    out.lateness = ((lm.latenessAt || '') >= (rm.latenessAt || '')) ? local.lateness : remote.lateness;
+    if (out.lateness === undefined) delete out.lateness;
+    const localNewer = (lm.updatedAt || '') >= (rm.updatedAt || '');
+    out.meta = localNewer ? Object.assign({}, rm, lm) : Object.assign({}, lm, rm);
+    ['actualsAt', 'mappingsAt', 'latenessAt'].forEach(k => { const v = [rm[k], lm[k]].filter(Boolean).sort().pop(); if (v) out.meta[k] = v; });
+    const pl = (lm.actualsAt || '') >= (rm.actualsAt || '') ? lm : rm;
+    ['paylocityImportedAt', 'paylocityMonths'].forEach(k => { if (k in pl) out.meta[k] = pl[k]; else delete out.meta[k]; });
+    // Anything else: keep it, from the newer side.
+    const newest = localNewer ? local : remote, other = localNewer ? remote : local;
+    Object.keys(Object.assign({}, other, newest)).forEach(k => { if (!(k in out) && k !== 'schemaVersion') out[k] = (k in newest) ? newest[k] : other[k]; });
+    out.schemaVersion = SCHEMA;
+    return out;
+  }
+
+  /* Another tab saved the matrix: drop this tab's parsed copy so the next
+     read takes theirs, instead of this tab writing its older copy back. */
+  try { window.addEventListener('storage', (e) => { if (e && e.key === KEY) _dbCache = null; }); } catch (e) {}
 
   /** Wipe + re-seed from the (possibly refreshed) window.STAFF_SEED. Keeps
       actuals and roster capacity edits? — no: full matrix reset. Actuals kept. */
@@ -1107,6 +1258,7 @@
     ymLabel, ymAdd, monthsBetween, currentYM, isPastYM, ymCmp,
     // store
     readDb, reseedMatrix, resetAll, exportJson, attachRemote, hydrateFromRemote,
+    adoptRemote, mergeFromRemote, mergeStaffDb, hasUnpushedEdits, markPushed, currentRev, pushNow,
     parseMatrixFile, importMatrix,
     // roster
     listPeople, getPerson, savePerson, monthHours, setMonthHours, capacityHours,
